@@ -40,7 +40,7 @@ async def bulk_generate(count: int = Query(default=10000, ge=1, le=20000)):
 
 
 @router.get("/api/transactions")
-async def list_transactions(limit: int = Query(default=100, le=1000), skip: int = 0):
+async def list_transactions(limit: int = Query(default=100, le=5000), skip: int = 0):
     db = get_db()
     cursor = db.transactions.find({}, {"_id": 0}).skip(skip).limit(limit)
     records = await cursor.to_list(length=limit)
