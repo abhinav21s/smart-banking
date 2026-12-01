@@ -1,0 +1,144 @@
+version: "3.9"
+
+# ---------------------------------------------------------------------------
+# One command to run everything:
+#   docker-compose up --build
+#
+# Boot order:
+#   mongo (healthy) → data_api → bootstrapper (generate + train) → ml_api → dashboard
+# ---------------------------------------------------------------------------
+
+services:
+
+  # ── MongoDB ──────────────────────────────────────────────────────────────
+  mongo:
+    image: mongo:7.0
+    container_name: banking_mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - banking_net
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ── MLflow ───────────────────────────────────────────────────────────────
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.13.1
+    container_name: banking_mlflow
+    command: >
+      mlflow server
+      --backend-store-uri /mlflow/mlruns
+      --default-artifact-root /mlflow/artifacts
+      --host 0.0.0.0
+      --port 5000
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow_data:/mlflow
+    networks:
+      - banking_net
+    restart: unless-stopped
+
+  # ── Data API ─────────────────────────────────────────────────────────────
+  data_api:
+    build:
+      context: .
+      dockerfile: data_api/Dockerfile
+    container_name: banking_data_api
+    ports:
+      - "8001:8001"
+    environment:
+      - MONGO_URI=mongodb://mongo:27017
+      - MONGO_DB=banking_db
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    depends_on:
+      mongo:
+        condition: service_healthy
+    networks:
+      - banking_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  # ── Bootstrapper: generate data + train models ───────────────────────────
+  # Runs once, then exits. ml_api waits for it to complete successfully.
+  bootstrapper:
+    build:
+      context: .
+      dockerfile: bootstrapper/Dockerfile
+    container_name: banking_bootstrapper
+    environment:
+      - MONGO_URI=mongodb://mongo:27017
+      - MONGO_DB=banking_db
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - MODEL_PATH=/app/models/best_model.pkl
+      - PIPELINE_PATH=/app/models/preprocessing_pipeline.pkl
+      - DATA_API_URL=http://data_api:8001
+      - TRANSACTION_COUNT=15000
+    volumes:
+      - model_artifacts:/app/models
+    depends_on:
+      data_api:
+        condition: service_healthy
+    networks:
+      - banking_net
+    restart: "no"
+
+  # ── ML Prediction API ─────────────────────────────────────────────────────
+  ml_api:
+    build:
+      context: .
+      dockerfile: ml_api/Dockerfile
+    container_name: banking_ml_api
+    ports:
+      - "8002:8002"
+    environment:
+      - MONGO_URI=mongodb://mongo:27017
+      - MONGO_DB=banking_db
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - MODEL_PATH=/app/models/best_model.pkl
+      - PIPELINE_PATH=/app/models/preprocessing_pipeline.pkl
+    volumes:
+      - model_artifacts:/app/models
+    depends_on:
+      bootstrapper:
+        condition: service_completed_successfully
+    networks:
+      - banking_net
+    restart: unless-stopped
+
+  # ── Streamlit Dashboard ───────────────────────────────────────────────────
+  dashboard:
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+    container_name: banking_dashboard
+    ports:
+      - "8501:8501"
+    environment:
+      - DATA_API_URL=http://data_api:8001
+      - ML_API_URL=http://ml_api:8002
+    depends_on:
+      - ml_api
+    networks:
+      - banking_net
+    restart: unless-stopped
+
+volumes:
+  mongo_data:
+  mlflow_data:
+  model_artifacts:
+
+networks:
+  banking_net:
+    driver: bridge
